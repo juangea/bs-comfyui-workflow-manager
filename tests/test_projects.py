@@ -709,10 +709,11 @@ def test_assigning_a_folder_never_overwrites_its_files():
     _seed()
     v = projects.create_project("v")
     projects.add_to_project("wf1.json", v["id"])
-    _raises("exists", projects.update_project, v["id"], folder=target)
+    mine = _read(wf.file_path("wf1.json"))
+    projects.update_project(v["id"], folder=target)
     assert _read(os.path.join(target, "wf1.json"))["mark"] == "valioso"
-    assert wf.exists("wf1.json"), "sin cambios si no se puede completar"
-    assert _project(projects.tree(), v["id"])["folder"] is None
+    assert _read(os.path.join(target, "wf1 (2).json")) == mine, "el nuestro toma otro nombre"
+    target = os.path.join(base, "destino2")
 
     f, _ = _with_folder(base)
     wf.write("render/wf1b.json", _wf("comfy"))
@@ -791,7 +792,7 @@ def test_legacy_migration_survives_a_failure_and_retries():
     assert config.legacy_root() is None
 
 
-def test_same_name_links_fail_before_moving_anything():
+def test_same_name_links_are_both_kept():
     base = fresh_env()
     from bswm import projects, workflows as wf
     wf.write("x/mismo.json", _wf("x"))
@@ -799,8 +800,9 @@ def test_same_name_links_fail_before_moving_anything():
     v = projects.create_project("v")
     projects.add_to_project("x/mismo.json", v["id"])
     projects.add_to_project("y/mismo.json", v["id"])
-    _raises("exists", projects.update_project, v["id"], folder=os.path.join(base, "fuera", "v"))
-    assert wf.exists("x/mismo.json") and wf.exists("y/mismo.json")
+    folder = os.path.join(base, "fuera", "v")
+    projects.update_project(v["id"], folder=folder)
+    assert sorted(_read(os.path.join(folder, n))["mark"] for n in ("mismo.json", "mismo (2).json")) == ["x", "y"]
     assert len(_project(projects.tree(), v["id"])["items"]) == 2
 
 

@@ -33,6 +33,8 @@
     different file that reached the project folder without passing through that tab, that file is kept as
     `name (conflict).json`.
 - **Stays in sync with ComfyUI** — renames and deletions made from ComfyUI's own panel also update projects.
+- **Refreshes by itself** — files that reach a project folder from another ComfyUI or a `git pull` show up in
+  a few seconds. An open tab is never replaced under you: a warning marks it if the folder has a newer version.
 - **Export** — one workflow, a selection, a folder or a whole project, to a `.zip`.
 - **Git** (optional) — per project folder: create a repository, commit, set a remote or create a GitHub
   repository (with `gh`), push/pull, browse history and restore. A project folder can also be part of a
@@ -65,7 +67,11 @@ the sidebar.
     project if you drop it on *Workflows*.
 - **Open by dragging:** drop workflows on the canvas to open them.
 - **Undo:** after a move, use **Undo** in the status line or `Ctrl+Z`.
-- **Own folders:** each project needs its own; two projects can't share a folder or be nested.
+- **Own folders:** each project needs its own; two projects can't share a folder or be nested. When you give a
+  project a folder, its workflows are moved to it. If the folder already has a different workflow with the
+  same name, both are kept and yours becomes `name (2).json`.
+- **Same folder from several ComfyUI servers:** each one shows what the others save. Deleting or renaming a
+  workflow in one doesn't remove it from the others.
 - **Keyboard:** `↑` `↓` move through the list, `Enter` opens, `F2` renames, `Del` deletes.
 - **New project:** the **+** next to *Projects*, or drop workflows on that heading. Choosing its own
   folder is optional.
@@ -83,6 +89,8 @@ Projects and links are kept. ComfyUI's workflows folder is now always the main l
   folder is moved or deleted. A project whose folder was inside that root keeps its workflows, but they
   become links to the new project's files, because project folders can't be nested.
 - Files of projects with their own folder are copied to `workflows/<project>` the first time you open them.
+- 1.0.x didn't copy a project's workflows when you gave it a folder. They are now copied to that folder; the
+  originals stay in Workflows, and files already in the folder with the same name are not touched.
 - Git now works on a project's own folder. To keep using a repository, give the project that folder.
 - With `--multi-user`, each user has their own projects. Data from 1.0.x stays with the `default` user.
 

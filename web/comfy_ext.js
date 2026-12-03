@@ -230,6 +230,9 @@ function isOpen(rel) {
   return !!(s && wf && s.isOpen(wf));
 }
 
+let openRequests = 0;
+let openRequested = "";
+
 window.bswmBridge = {
   available: () => !!store(),
 
@@ -243,7 +246,7 @@ window.bswmBridge = {
       active: a ? {
         rel: relOf(a.path), name: a.filename, modified: !!a.isModified, temporary: !!a.isTemporary,
       } : null,
-      open: s.openWorkflows.map((w) => ({ rel: relOf(w.path), modified: !!w.isModified })),
+      open: s.openWorkflows.map((w) => ({ rel: relOf(w.path), modified: !!w.isModified, loaded: !!w.isLoaded })),
     };
   },
 
@@ -283,6 +286,53 @@ window.bswmBridge = {
     const wasOpen = s.isOpen(wf);
     await activate(wf);
     return { switched: wasOpen };
+  },
+
+  // Abre un workflow con la versión más nueva. Una pestaña activa o con cambios nunca se sustituye: si la
+  // carpeta del proyecto tiene otra más nueva, devuelve `outdated`. Tampoco se trae entonces a ComfyUI: la
+  // fecha que conoce la pestaña es lo que permite conservar las dos versiones al guardar.
+  // `newer`: lo que dice el árbol, que puede llevar unos segundos de retraso.
+  async openNewest(rel, newer = false) {
+    const s = store();
+    const request = ++openRequests;
+    openRequested = rel;
+    const wanted = () => request === openRequests;      // false si ya se ha pedido abrir otro
+    let wf = find(rel);
+    let place = -1;
+    if (wf && s.isOpen(wf)) {
+      const loaded = wf.isLoaded;
+      if (!loaded || newer) newer = (await postApi("/workflow/prepare-open", { path: rel, check: true })).newer;
+      if (!wanted()) return { outdated: false };
+      if (loaded && !newer) return { ...(await this.open(rel)), outdated: false };
+      if (newer) {
+        // Restaurada al arrancar: ComfyUI recupera aquí su borrador, que puede tener cambios sin guardar.
+        // Un archivo estropeado no se puede leer: se sustituye por el de la carpeta del proyecto.
+        if (!loaded) await wf.load().catch(console.warn);
+        if (!wanted()) return { outdated: false };
+        if (s.isActive(wf) || wf.isModified) return { ...(await this.open(rel)), outdated: true };
+        // Recargarla sin cerrarla recuperaría su borrador, que ComfyUI guarda al salir de cada pestaña.
+        place = s.openWorkflows.findIndex((w) => w.path === wf.path);
+        if (place >= 0) await s.closeWorkflow(wf);
+      }
+    }
+    let failure = null;
+    try {
+      await postApi("/workflow/prepare-open", { path: rel });
+      await syncKeepingChanges();
+    } catch (e) {
+      if (place < 0) throw e;
+      failure = e;        // la pestaña que se ha cerrado vuelve con lo que hay en ComfyUI
+    }
+    if (!wanted() && place < 0) return { outdated: false };
+    const result = await this.open(rel);
+    wf = find(rel);
+    const now = s.openWorkflows.findIndex((w) => wf && w.path === wf.path);
+    if (place >= 0 && now >= 0 && now !== place) s.reorderWorkflows?.(now, place);
+    // Vuelve siempre, pero sin quedarse delante de la que se ha pedido después.
+    const last = wanted() ? null : find(openRequested);
+    if (last && s.isOpen(last)) await activate(last);
+    if (failure) throw failure;
+    return { ...result, outdated: false };
   },
 
   // Renombra/mueve un workflow con pestaña abierta usando ComfyUI, para que la pestaña lo siga.
@@ -384,11 +434,7 @@ function installCanvasDrop() {
     e.stopPropagation();
     try {
       for (const rel of JSON.parse(e.dataTransfer.getData(CANVAS_DRAG_TYPE))) {
-        if (!isOpen(rel) || !window.bswmBridge.isLoaded(rel)) {
-          await postApi("/workflow/prepare-open", { path: rel });
-          await syncKeepingChanges();
-        }
-        await window.bswmBridge.open(rel);
+        await window.bswmBridge.openNewest(rel);
       }
     } catch (err) {
       toast("error", errorText(err));

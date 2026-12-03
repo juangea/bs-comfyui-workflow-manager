@@ -179,7 +179,7 @@ def test_giving_a_folder_to_a_project_is_all_or_nothing():
     projects.link_workflow(p["id"], "b.json")
     target = os.path.join(tmp, "destino")
     os.makedirs(os.path.join(target, "b.json"))     # una carpeta con el nombre de un archivo
-    _raises("exists", projects.update_project, p["id"], folder=target)
+    assert projects.update_project(p["id"], folder=target, dry_run=True)["renamed"] == [{"old": "b.json", "new": "Tag/b (2).json"}]
     assert workflows.exists("a.json") and workflows.exists("b.json")
     assert not projects.load_db()["projects"][0].get("folder")
 
@@ -679,6 +679,119 @@ def test_adding_again_to_the_same_project_doesnt_ask():
     assert [l["subfolder"] for l in projects.load_db()["links"]] == ["otra"]
 
 
+def _old_folder_project(tmp, content=WF):
+    """La BD tal como la deja la 1.0.x al dar carpeta a un proyecto que ya tenía workflows."""
+    p = projects.create_project("P")
+    workflows.write("a.json", content)
+    projects.add_to_project("a.json", p["id"], "sub")
+    folder = os.path.join(tmp, "ext")
+    os.makedirs(folder)
+    db = projects.load_db()
+    db["projects"][0].update(folder=folder, storage="folder")
+    db["projects"][0].pop("prefix")
+    db["version"] = 1
+    save_json(config.get_db_path(), db)
+    return p, folder
+
+
+def test_folder_given_in_1_0_gets_its_workflows():
+    tmp = _setup()
+    p, folder = _old_folder_project(tmp)
+    assert [i["path"] for i in projects.tree()["projects"][0]["items"]] == ["P/sub/a.json"]
+    assert _text(os.path.join(folder, "sub", "a.json")) == WF
+    assert workflows.exists("a.json"), "el original no se toca"
+    db = projects.load_db()
+    assert db["links"] == [] and "pending_links" not in db
+    workflows.write("P/sub/a.json", '{"v": 2}', overwrite=True)
+    assert projects.on_saved("P/sub/a.json") == "P"
+    assert _text(os.path.join(folder, "sub", "a.json")) == '{"v": 2}'
+
+
+def test_folder_given_in_1_0_keeps_what_it_already_had():
+    tmp = _setup()
+    p, folder = _old_folder_project(tmp)
+    _write(os.path.join(folder, "sub", "a.json"), '{"v": "de la carpeta"}')
+    projects.tree()
+    assert _text(os.path.join(folder, "sub", "a.json")) == '{"v": "de la carpeta"}'
+    assert _text(workflows.file_path("a.json")) == WF
+
+
+def test_folder_given_in_1_0_waits_until_it_is_available():
+    tmp = _setup()
+    p, folder = _old_folder_project(tmp)
+    os.rmdir(folder)
+    projects.tree()
+    assert not workflows.exists("P/sub/a.json") and len(projects.load_db()["pending_links"]) == 1
+    os.makedirs(folder)
+    projects.tree()
+    assert os.path.isfile(os.path.join(folder, "sub", "a.json"))
+    assert "pending_links" not in projects.load_db()
+
+
+def test_pending_links_survive_losing_the_folder_or_the_project():
+    tmp = _setup()
+    p, folder = _old_folder_project(tmp)
+    os.rmdir(folder)
+    projects.tree()
+    projects.update_project(p["id"], folder="")
+    assert [i["path"] for i in projects.tree()["projects"][0]["items"]] == ["a.json"]
+    assert "pending_links" not in projects.load_db()
+    for bad in ("x", [1, {"project_id": []}, {"project_id": "no", "workflow_ref": "a.json"}],
+                [{"project_id": p["id"], "workflow_ref": "a.json", "subfolder": ["x"]}]):
+        db = projects.load_db()
+        db["pending_links"] = bad
+        projects.save_db(db)
+        assert "pending_links" not in projects.load_db()
+
+
+def _give_folder_with_tabs(tmp):
+    """Lo que hace el panel: plan, mover con ComfyUI los que tienen pestaña, y confirmar."""
+    p = projects.create_project("P")
+    for name in ("a.json", "b.json"):
+        workflows.write(name, WF)
+        projects.add_to_project(name, p["id"])
+    folder = os.path.join(tmp, "ext")
+    plan = projects.update_project(p["id"], folder=folder, dry_run=True)
+    assert plan == {"prefix": "P", "moves": [{"old": "a.json", "new": "P/a.json"}, {"old": "b.json", "new": "P/b.json"}],
+                    "renamed": []}
+    assert projects.load_db()["projects"][0]["folder"] is None and workflows.exists("a.json")
+    workflows.relocate("a.json", "P/a.json")
+    return p, folder
+
+
+def test_give_folder_with_an_open_tab():
+    tmp = _setup()
+    p, folder = _give_folder_with_tabs(tmp)
+    p = projects.update_project(p["id"], folder=folder, prefix="P", moved={"a.json": "P/a.json"})
+    assert p["prefix"] == "P"
+    assert sorted(os.listdir(folder)) == ["a.json", "b.json"]
+    assert not workflows.exists("a.json") and not workflows.exists("b.json")
+    assert projects.load_db()["links"] == []
+
+
+def test_give_folder_with_an_open_tab_fails_cleanly():
+    tmp = _setup()
+    p, folder = _give_folder_with_tabs(tmp)
+    before = projects.load_db()
+    _write(os.path.join(folder, "a.json"), '{"otro": 1}')
+    _raises("exists", projects.update_project, p["id"], folder=folder, prefix="P", moved={"a.json": "P/a.json"})
+    os.remove(os.path.join(folder, "a.json"))
+    # Un archivo ajeno en el prefijo pasaría a ser del proyecto.
+    workflows.write("P/ajeno.json", WF)
+    _raises("exists", projects.update_project, p["id"], folder=folder, prefix="P", moved={"a.json": "P/a.json"})
+    workflows.remove_file("P/ajeno.json")
+    _raises("exists", projects.update_project, p["id"], folder=folder, prefix="P", moved={"a.json": "P/a.json", "b.json": "P/b.json"})
+    for bad in ("", "../x", ".", None):
+        _raises("bad_path", projects.update_project, p["id"], folder=folder, prefix=bad, moved={"a.json": "P/a.json"})
+    _raises("bad_path", projects.update_project, p["id"], folder=folder, prefix="P", moved="a.json")
+    assert projects.load_db() == before and os.listdir(folder) == []
+    assert workflows.exists("P/a.json") and workflows.exists("b.json")
+    # El panel devuelve la pestaña a su sitio. La carpeta vacía que queda no se reutiliza: podría ser de otro.
+    workflows.relocate("P/a.json", "a.json")
+    assert projects.update_project(p["id"], folder=folder)["prefix"] == "P (2)"
+    assert sorted(os.listdir(folder)) == ["a.json", "b.json"]
+
+
 def test_rename_event_without_a_real_move_changes_nothing():
     tmp = _setup()
     p, rel, mirror = _synced(tmp)
@@ -946,3 +1059,179 @@ def test_git_timeout_ends_the_command_and_its_children():
     assert rc == -2 and time.time() - started < 15
     time.sleep(3.5)
     assert not os.path.exists(mark)
+
+
+def test_files_from_another_comfyui_show_up_and_newer_ones_are_marked():
+    tmp = _setup()
+    p = _folder_project(tmp)
+    items = lambda: {i["ref"]: i for pr in projects.tree()["projects"] if pr["id"] == p["id"] for i in pr["items"]}   # noqa: E731
+    assert items() == {}
+    mirror = os.path.join(p["folder"], "sub", "a.json")
+    _write(mirror)
+    assert items()["sub/a.json"]["exists"] and not items()["sub/a.json"]["newer"]
+    projects.prepare_open("P/sub/a.json")
+    assert not items()["sub/a.json"]["newer"]
+    later = time.time() + 60
+    _write(mirror, WF + " ")
+    os.utime(mirror, (later, later))
+    assert items()["sub/a.json"]["newer"]
+    assert projects.newer_in_folder("P/sub/a.json") and items()["sub/a.json"]["newer"]      # no la ha traído
+    projects.prepare_open("P/sub/a.json")
+    assert not items()["sub/a.json"]["newer"]
+    os.utime(workflows.file_path("P/sub/a.json"), (later + 60, later + 60))
+    assert not items()["sub/a.json"]["newer"]
+
+
+def test_listing_with_a_loaded_database_only_reads():
+    tmp = _setup()
+    p = _folder_project(tmp)
+    _write(os.path.join(p["folder"], "a.json"))
+    db = projects.load_db()
+    before = json.dumps(db, sort_keys=True)
+    with open(config.get_db_path(), "rb") as fh:
+        saved = fh.read()
+    assert projects.tree(db) == projects.tree()
+    assert json.dumps(db, sort_keys=True) == before
+    with open(config.get_db_path(), "rb") as fh:
+        assert fh.read() == saved
+
+
+def test_newer_in_folder_is_false_when_there_is_nothing_to_compare():
+    tmp = _setup()
+    _folder_project(tmp)
+    _write(workflows.file_path("suelto.json"))
+    assert not projects.newer_in_folder("suelto.json")
+    assert not projects.newer_in_folder("P/no-existe.json")
+    _write(os.path.join(tmp, "P_folder", "b.json"))
+    assert not projects.newer_in_folder("P/b.json")
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _shared_folder(tmp):
+    """Proyecto de etiquetas con `a` y `b`, y una carpeta donde otro ComfyUI ya ha guardado otro `a` y el mismo `b`."""
+    p = projects.create_project("P")
+    for name in ("a.json", "b.json"):
+        workflows.write(name, WF)
+        projects.add_to_project(name, p["id"])
+    folder = os.path.join(tmp, "ext")
+    _write(os.path.join(folder, "a.json"), '{"otro": 1}')
+    _write(os.path.join(folder, "b.json"), WF)
+    return p, folder
+
+
+def test_give_folder_where_another_comfyui_has_a_workflow_with_that_name():
+    tmp = _setup()
+    p, folder = _shared_folder(tmp)
+    plan = projects.update_project(p["id"], folder=folder, dry_run=True)
+    assert plan["renamed"] == [{"old": "a.json", "new": "P/a (2).json"}]
+    projects.update_project(p["id"], folder=folder)
+    assert sorted(os.listdir(folder)) == ["a (2).json", "a.json", "b.json"]
+    assert _read(os.path.join(folder, "a.json")) == '{"otro": 1}' and _read(os.path.join(folder, "a (2).json")) == WF
+    items = [i["ref"] for i in projects.tree()["projects"][0]["items"]]
+    assert sorted(items) == ["a (2).json", "a.json", "b.json"]
+    assert not workflows.exists("a.json") and projects.load_db()["links"] == []
+
+
+def test_give_folder_with_a_taken_name_and_its_tab_open():
+    tmp = _setup()
+    p, folder = _shared_folder(tmp)
+    plan = projects.update_project(p["id"], folder=folder, dry_run=True)
+    move = next(m for m in plan["moves"] if m["old"] == "a.json")
+    workflows.relocate(move["old"], move["new"])
+    for bad in ({"a.json": "P/sub/a.json"}, {"a.json": "fuera.json"}, {"a.json": 3}, ["a.json"]):
+        _raises("bad_path", projects.update_project, p["id"], folder=folder, prefix=plan["prefix"], moved=bad)
+    projects.update_project(p["id"], folder=folder, prefix=plan["prefix"], moved={"a.json": move["new"]})
+    assert sorted(os.listdir(folder)) == ["a (2).json", "a.json", "b.json"]
+    assert _read(os.path.join(folder, "a.json")) == '{"otro": 1}'
+
+
+def test_give_folder_to_workflows_that_share_a_name():
+    tmp = _setup()
+    p = projects.create_project("P")
+    for name, text in (("uno/x.json", WF), ("dos/x.json", '{"nodes": []}')):
+        workflows.write(name, text)
+        projects.add_to_project(name, p["id"])
+    folder = os.path.join(tmp, "ext")
+    projects.update_project(p["id"], folder=folder)
+    assert sorted(os.listdir(folder)) == ["x (2).json", "x.json"]
+    assert {_read(os.path.join(folder, n)) for n in os.listdir(folder)} == {WF, '{"nodes": []}'}
+
+
+def test_give_folder_rolls_back_everything_if_a_copy_fails():
+    tmp = _setup()
+    p, folder = _shared_folder(tmp)
+    before = projects.load_db()
+    real = projects.copy_atomic
+    calls = []
+
+    def failing(src, dst):
+        calls.append(dst)
+        if len(calls) == 2:
+            raise OSError("disco lleno")
+        return real(src, dst)
+    projects.copy_atomic = failing
+    try:
+        projects.update_project(p["id"], folder=folder)
+        raise AssertionError("no falló")
+    except OSError:
+        pass
+    finally:
+        projects.copy_atomic = real
+    assert projects.load_db() == before
+    assert workflows.exists("a.json") and workflows.exists("b.json")
+    assert sorted(os.listdir(folder)) == ["a.json", "b.json"] and _read(os.path.join(folder, "a.json")) == '{"otro": 1}'
+
+
+def test_damaged_pending_links_dont_break_the_panel_nor_the_next_import():
+    tmp = _setup()
+    p = projects.create_project("P")
+    workflows.write("a.json", WF)
+    data = projects.load_db()
+    data["pending_links"] = [{"project_id": p["id"], "workflow_ref": "a.json"}]
+    projects.import_db(json.loads(json.dumps(data)), merge=True)
+    assert [i["path"] for i in projects.tree()["projects"][0]["items"]] == ["a.json"]
+    projects.import_db(json.loads(json.dumps(projects.load_db())), merge=True)
+    assert len(projects.load_db()["links"]) == 1
+
+
+def test_a_dead_network_folder_is_not_asked_every_time():
+    calls = []
+    real_isdir, real_clock = os.path.isdir, time.monotonic
+    now = [1000.0]
+
+    def slow(path):
+        calls.append(path)
+        now[0] += 5
+        return False
+    os.path.isdir, time.monotonic = slow, lambda: now[0]
+    try:
+        assert not projects._folder_answers("X") and not projects._folder_answers("X")
+        assert len(calls) == 1
+        now[0] += projects.SLOW_FOLDER_WAIT + 1
+        os.path.isdir = lambda path: True
+        assert projects._folder_answers("X")
+    finally:
+        os.path.isdir, time.monotonic = real_isdir, real_clock
+        projects._slow_folders.clear()
+
+
+def test_saving_keeps_what_another_comfyui_has_just_saved():
+    tmp = _setup()
+    p = _folder_project(tmp)
+    rel, mirror = "P/a.json", os.path.join(p["folder"], "a.json")
+    workflows.write(rel, WF)
+    projects.mirror_saved(rel, created=True)
+    known = os.stat(workflows.file_path(rel)).st_mtime
+    _write(mirror, '{"de": "A"}')
+    os.utime(mirror, (known + 1, known + 1))        # dentro del margen de los discos de red
+    _write(workflows.file_path(rel), WF + " ")
+    assert projects.mirror_saved(rel, previous=known * 1000, base=WF)[1] == "a (conflict).json"
+    assert _read(os.path.join(p["folder"], "a (conflict).json")) == '{"de": "A"}'
+    # Con la copia al día no hay conflicto, aunque la fecha se redondee.
+    os.utime(mirror, (known + 1, known + 1))
+    _write(workflows.file_path(rel), WF + "  ")
+    assert projects.mirror_saved(rel, previous=known * 1000, base=WF + " ")[1] is None

@@ -46,6 +46,7 @@ from .util import (
 DB_VERSION = 2
 DEFAULT_COLOR = "#AC1F23"
 
+SLOW_FOLDER_WAIT = 120
 MTIME_SLACK = 2.0          # los discos de red redondean las fechas: no es un cambio real
 log = logging.getLogger("BS_Workflow_Manager")
 _legacy_failed = set()     # raíces antiguas que no se han podido migrar en esta sesión
@@ -94,6 +95,7 @@ def load_db():
         changed = True
     for p in db["projects"]:
         changed = _normalize_project(db, p) or changed
+    changed = _links_into_folders(db) or changed
     changed = _drop_unusable_links(db) or changed
     if changed:
         save_db(db)
@@ -120,6 +122,74 @@ def _repair_folders(db):
                 log.warning("Project %s no longer uses its folder: %s", p.get("name"), exc)
                 p["folder"] = None
                 p["prefix"] = None
+
+
+def _links_into_folders(db):
+    """Copia a los proyectos con carpeta los workflows que tienen vinculados.
+
+    La 1.0.x asignaba la carpeta sin llevar nada a ella, y dejaba los vínculos. Solo copia: el original
+    sigue en Workflows, y lo que ya esté en el proyecto con ese nombre no se toca. Mientras la carpeta no
+    esté disponible se guardan aparte, para reintentarlo. True si ha cambiado algo.
+    """
+    usable = lambda l: (isinstance(l, dict) and isinstance(l.get("project_id"), str)   # noqa: E731
+                        and isinstance(l.get("subfolder") or "", str) and _usable_ref(l))
+    known = {p["id"]: p for p in db["projects"]}
+    stale = [l for l in db["links"] if usable(l) and (known.get(l["project_id"]) or {}).get("folder")]
+    waiting = db.pop("pending_links", [])
+    retry = []
+    for l in [l for l in (waiting if isinstance(waiting, list) else []) if usable(l)] + stale:
+        p = known.get(l["project_id"])
+        if not p:
+            continue
+        if not p.get("folder"):
+            # Ha perdido la carpeta mientras esperaba: vuelve a ser un vínculo normal.
+            if not any(usable(o) and o["project_id"] == p["id"] and o["workflow_ref"] == l["workflow_ref"] for o in db["links"]):
+                db["links"].append(_new_link(p["id"], l["workflow_ref"], l.get("subfolder") or ""))
+            continue
+        if _has_mirror(p) and not _folder_answers(p["folder"]):
+            retry.append(l)
+            continue
+        try:
+            _copy_into_project(p, l)
+        except (OSError, UserError) as exc:
+            if any(l is s for s in stale):      # la primera vez: el panel lo reintenta cada pocos segundos
+                log.warning("Workflow %s not copied to project %s yet: %s", l["workflow_ref"], p.get("name"), exc)
+            retry.append(l)
+    if retry:
+        db["pending_links"] = retry
+    if stale:       # ya están copiados, o esperando aparte
+        db["links"] = [l for l in db["links"] if not any(l is s for s in stale)]
+    return bool(stale) or retry != waiting
+
+
+_slow_folders = {}      # carpeta -> hasta cuándo no se vuelve a preguntar por ella
+
+
+def _folder_answers(folder):
+    """`isdir`, sin insistir con un disco de red caído: cada intento puede parar ComfyUI varios segundos."""
+    started = time.monotonic()
+    if started < _slow_folders.get(folder, 0):
+        return False
+    found = os.path.isdir(folder)
+    if not found and time.monotonic() - started > 0.5:
+        _slow_folders[folder] = time.monotonic() + SLOW_FOLDER_WAIT
+    else:
+        _slow_folders.pop(folder, None)
+    return found
+
+
+def _copy_into_project(p, l):
+    old = normalize_rel(l["workflow_ref"])
+    ref = join_rel(normalize_rel(l.get("subfolder") or ""), os.path.basename(old))
+    new = join_rel(p["prefix"], ref)
+    if fold_case(old).startswith(fold_case(p["prefix"]) + "/") or not workflows.exists(old):
+        return
+    mirror = _mirror_file(p, ref) if _has_mirror(p) else None
+    if os.path.exists(workflows.file_path(new)) or (mirror and os.path.exists(mirror)):
+        return
+    copy_atomic(workflows.file_path(old), workflows.file_path(new))
+    if mirror:
+        copy_atomic(workflows.file_path(new), mirror)
 
 
 def _drop_unusable_links(db):
@@ -228,6 +298,8 @@ def import_db(data, merge=False):
     db["projects"] = list(by_id.values())
     link_ids = {l["id"] for l in db["links"]}
     db["links"].extend(l for l in data["links"] if l["id"] not in link_ids)
+    if isinstance(data.get("pending_links"), list):
+        db["pending_links"] = db.get("pending_links", []) + data["pending_links"]
     _repair_folders(db)
     return save_db(db)
 
@@ -486,9 +558,15 @@ def create_project(name, color=DEFAULT_COLOR, folder=None, notes="", subfolders=
     return project
 
 
-def update_project(pid, name=None, color=None, notes=None, folder=None):
-    """Actualiza un proyecto. `folder`: None = no tocar; "" = quitar la carpeta propia."""
-    _check_texts(name, color, notes, folder)
+def update_project(pid, name=None, color=None, notes=None, folder=None, dry_run=False, prefix=None, moved=None):
+    """Actualiza un proyecto. `folder`: None = no tocar; "" = quitar la carpeta propia.
+
+    `dry_run`: no cambia nada; dice qué archivos se moverían en ComfyUI al dar carpeta al proyecto.
+    `moved`: {antes: ahora} de los de ese plan ya movidos con su pestaña, al `prefix` que indicaba.
+    """
+    _check_texts(name, color, notes, folder, prefix)
+    if moved is not None and not (isinstance(moved, dict) and all(isinstance(m, str) for m in moved.values())):
+        raise UserError("bad_path", path=str(moved))
     db = load_db()
     p = _get(db, pid)
     if name is not None:
@@ -503,14 +581,29 @@ def update_project(pid, name=None, color=None, notes=None, folder=None):
         p["color"] = color
     if notes is not None:
         p["notes"] = notes
+    if dry_run:
+        return _plan_folder(db, p, (folder or "").strip())
     if folder is not None:
-        _change_folder(db, p, folder.strip())
+        _change_folder(db, p, folder.strip(), prefix, moved)
     p["modified"] = _now()
     save_db(db)
     return p
 
 
-def _change_folder(db, p, new_folder):
+def _plan_folder(db, p, new_folder):
+    if not new_folder or p.get("folder"):
+        return {"prefix": p.get("prefix"), "moves": [], "renamed": []}
+    _check_folder_overlap(db, p, _check_folder(new_folder))
+    p["folder"] = _prepare_folder(new_folder)
+    moves = _plan_links(db, p)
+    return {"prefix": p["prefix"], "moves": [
+        {"old": old, "new": new} for _, old, new in moves
+        if old != new and workflows.exists(old) and _owner_by_path(db, old)[0] in (None, p)],
+        "renamed": [{"old": old, "new": new} for _, old, new in moves
+                    if os.path.basename(old) != os.path.basename(new) and workflows.exists(old)]}
+
+
+def _change_folder(db, p, new_folder, prefix=None, moved=None):
     old_folder = p.get("folder")
     if new_folder == old_folder:
         return                  # sin comprobar nada: puede estar sin montar o ser de otro sistema
@@ -543,7 +636,7 @@ def _change_folder(db, p, new_folder):
             _undo_relocations(moved)
             raise
         return
-    _links_to_folder(db, p, new_folder)
+    _links_to_folder(db, p, new_folder, prefix, moved)
 
 
 def _refs_under(prefix):
@@ -592,24 +685,76 @@ def _check_mirror_free(p, ref, source):
         raise UserError("exists", path=mirror)
 
 
-def _links_to_folder(db, p, new_folder):
+def _free_target(p, old, wanted, planned):
+    """`wanted`, o el primer `nombre (2)` que no sea de otro workflow en ComfyUI ni en la carpeta del proyecto."""
+    base, ext = os.path.splitext(wanted)
+    new, n = wanted, 1
+    while not _target_free(p, old, new, planned):
+        n += 1
+        new = f"{base} ({n}){ext}"
+    return new
+
+
+def _target_free(p, old, new, planned):
+    if fold_case(new) in planned or (new != old and os.path.lexists(workflows.file_path(new))):
+        return False
+    mirror = _mirror_file(p, new[len(p["prefix"]) + 1:]) if _has_mirror(p) else None
+    if not mirror or not os.path.lexists(mirror):
+        return True
+    # Uno igual es el mismo workflow. Si el nuestro ya no existe, no hay nada que pueda pisarlo.
+    return not workflows.exists(old) or (os.path.isfile(mirror) and _same_bytes(workflows.file_path(old), mirror))
+
+
+def _plan_links(db, p, prefix=None, done=None):
+    """Elige el prefijo y comprueba todo antes de mover nada, para no quedarse a medias.
+
+    `done`: {antes: ahora} de los que ya se han movido a `prefix` con su pestaña. Un nombre ya usado por otro
+    workflow, como el que otro ComfyUI haya guardado en esa carpeta, no se pisa: el nuestro toma otro.
+    """
+    done = done or {}
+    p["prefix"] = None
+    if done and not _in_comfy(p["folder"]):
+        # Elegirlo de nuevo daría otro nombre: el del plan ya está ocupado, por los archivos movidos.
+        if not _valid_prefix(db, p, prefix):
+            raise UserError("bad_path", path=prefix)
+        p["prefix"] = prefix
+    else:
+        p["prefix"] = _assign_prefix(db, p)
+    links = [(l, normalize_rel(l["workflow_ref"])) for l in db["links"] if l["project_id"] == p["id"]]
+    planned = set()
+    targets = {}
+    # Primero los ya movidos: su nombre está decidido.
+    for l, old in sorted(links, key=lambda x: x[1] not in done):
+        wanted = join_rel(p["prefix"], join_rel(l.get("subfolder") or "", os.path.basename(old)))
+        if old in done:
+            new = done[old]
+            if os.path.dirname(new) != os.path.dirname(wanted):
+                raise UserError("bad_path", path=new)
+            if workflows.exists(old) or not workflows.exists(new):
+                raise UserError("exists" if workflows.exists(old) else "not_found", path=old)
+            if fold_case(new) in planned:
+                raise UserError("exists", path=new)
+            if _has_mirror(p):
+                _check_mirror_free(p, new[len(p["prefix"]) + 1:], workflows.file_path(new))
+        else:
+            new = _free_target(p, old, wanted, planned)
+        planned.add(fold_case(new))
+        targets[id(l)] = new
+    moves = [(l, old, targets[id(l)]) for l, old in links]
+    if done and not _in_comfy(p["folder"]):
+        # En el prefijo no puede haber nada más: pasaría a ser del proyecto sin haberlo pedido.
+        arrived = {fold_case(new) for new in done.values()}
+        for ref in _refs_under(p["prefix"]):
+            if fold_case(join_rel(p["prefix"], ref)) not in arrived:
+                raise UserError("exists", path=join_rel(p["prefix"], ref))
+    return moves
+
+
+def _links_to_folder(db, p, new_folder, prefix=None, done=None):
     """Da carpeta propia a un proyecto de etiquetas: sus archivos pasan a su prefijo y a la carpeta."""
     p["folder"] = new_folder
-    p["prefix"] = None
-    p["prefix"] = _assign_prefix(db, p)
-    mine = [l for l in db["links"] if l["project_id"] == p["id"]]
-    moves = []
-    planned = set()
-    for l in mine:
-        old = normalize_rel(l["workflow_ref"])
-        new = join_rel(p["prefix"], join_rel(l.get("subfolder") or "", os.path.basename(old)))
-        # Se comprueba todo antes de mover nada, para no quedarse a medias.
-        if (workflows.exists(new) and new != old) or fold_case(new) in planned:
-            raise UserError("exists", path=new)
-        planned.add(fold_case(new))
-        if _has_mirror(p) and workflows.exists(old):
-            _check_mirror_free(p, new[len(p["prefix"]) + 1:], workflows.file_path(old))
-        moves.append((l, old, new))
+    done = {normalize_rel(old): normalize_rel(new) for old, new in (done or {}).items()}
+    moves = _plan_links(db, p, prefix, done)
     moved, created = [], []
     try:
         for l, old, new in moves:
@@ -626,9 +771,10 @@ def _links_to_folder(db, p, new_folder):
                         copy_atomic(workflows.file_path(new), mirror)
                 db["links"].remove(l)
                 continue
-            if workflows.exists(old):
-                workflows.relocate(old, new)
-                moved.append((old, new))
+            if old in done or workflows.exists(old):
+                if old not in done:
+                    workflows.relocate(old, new)
+                    moved.append((old, new))
                 if mirror:
                     if not os.path.exists(mirror):      # uno igual ya estaba allí: no es nuestro para borrarlo
                         created.append(mirror)
@@ -900,11 +1046,14 @@ def _project_items(db, p):
                 if not known:
                     refs[fold_case(w["rel"])] = w
                 elif w["mtime"] > known["mtime"]:
-                    refs[fold_case(w["rel"])] = {**w, "rel": known["rel"], "name": known["name"], "folder": known["folder"]}
+                    # La misma diferencia que hace que `_pull_newest` traiga la copia del proyecto.
+                    newer = w["size"] != known["size"] or w["mtime"] > known["mtime"] + MTIME_SLACK
+                    refs[fold_case(w["rel"])] = {**w, "rel": known["rel"], "name": known["name"],
+                                                 "folder": known["folder"], "newer": newer}
         for w in refs.values():
             ref = w["rel"]
             items.append({"path": join_rel(prefix, ref), "ref": ref, "name": w["name"], "folder": w["folder"],
-                          "exists": True, "size": w["size"], "mtime": w["mtime"],
+                          "exists": True, "size": w["size"], "mtime": w["mtime"], "newer": w.get("newer", False),
                           "shared": bool(_ref_links(db, join_rel(prefix, ref)))})
     else:
         for l in db["links"]:
@@ -914,7 +1063,7 @@ def _project_items(db, p):
             stat = _stat(workflows.abs_path(ref))
             items.append({"path": ref, "ref": ref, "name": os.path.basename(ref),
                           "folder": l.get("subfolder") or "", "exists": stat is not None,
-                          "size": stat[0] if stat else 0, "mtime": stat[1] if stat else 0,
+                          "size": stat[0] if stat else 0, "mtime": stat[1] if stat else 0, "newer": False,
                           "shared": len(_ref_links(db, ref)) > 1 or bool(_owner_by_path(db, ref)[0])})
     items.sort(key=lambda i: i["path"].lower())
     return items
@@ -939,9 +1088,9 @@ def _project_subfolders(p, items):
     return sorted(subs, key=str.lower)
 
 
-def tree():
-    """Estado completo para la UI: proyectos y workflows en un mismo árbol."""
-    db = load_db()
+def tree(db=None):
+    """Estado completo para la UI: proyectos y workflows en un mismo árbol. Con `db` solo lee."""
+    db = load_db() if db is None else db
     general = workflows.list_tree()
     prefixes = [p["prefix"] for p in db["projects"] if p.get("prefix")]
 
@@ -1052,12 +1201,24 @@ def _mirror_changed_since(p, ref, previous, base=None):
         return False
     mirror = _mirror_file(p, ref)
     stat = _stat(mirror)
-    if not stat or stat[1] <= (previous / 1000 if previous > 1e11 else previous) + MTIME_SLACK:
+    known = previous / 1000 if previous > 1e11 else previous
+    # Con el contenido a mano se compara aunque la fecha apenas cambie: otro ComfyUI puede acabar de guardar.
+    if not stat or stat[1] <= known + (0 if isinstance(base, str) else MTIME_SLACK):
         return False
     if isinstance(base, str):
         with open(mirror, "rb") as fh:
             return fh.read().decode("utf-8-sig", "replace") != base
     return True
+
+
+def newer_in_folder(path):
+    """True si la carpeta del proyecto tiene una versión más nueva que la de ComfyUI. No cambia nada."""
+    db = load_db()
+    p, ref = _owner_by_path(db, normalize_rel(path))
+    if not p or not _mirror_ready(p) or _case_clash(p, ref):
+        return False
+    g, m = _stat(workflows.file_path(join_rel(p["prefix"], ref))), _stat(_mirror_file(p, ref))
+    return bool(g and m and m[1] > g[1] and (g[0] != m[0] or m[1] - g[1] > MTIME_SLACK))
 
 
 def prepare_open(path):

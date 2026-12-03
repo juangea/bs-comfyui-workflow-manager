@@ -299,6 +299,8 @@ body.shift-drag, body.shift-drag * { cursor: grabbing !important; }
 .t-badge { flex-shrink: 0; color: var(--text-faint); display: inline-flex; }
 .t-badge svg { width: 12px; height: 12px; }
 .t-badge.warn { color: var(--amber-400); }
+.t-badge.t-outdated { display: none; }
+.t-row.tab-outdated .t-badge.t-outdated { display: inline-flex; }
 
 .t-empty { padding: 8px 10px 10px 22px; color: var(--text-faint); font-size: 12px; }
 .t-empty .btn { display: block; margin-top: 8px; }

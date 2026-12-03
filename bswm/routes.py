@@ -115,7 +115,8 @@ async def api_config(request):
 
 @get("/tree")
 async def api_tree(request):
-    return web.json_response(projects.tree())
+    # El panel lo pide cada pocos segundos: recorrer una carpeta de red lenta no debe parar ComfyUI.
+    return web.json_response(await asyncio.to_thread(projects.tree, projects.load_db()))
 
 
 # ----------------------------- explorador de carpetas del servidor -----------------------------
@@ -142,7 +143,10 @@ async def api_workflow_download(request):
 
 @post("/workflow/prepare-open")
 async def api_prepare_open(request):
-    return _ok(path=projects.prepare_open((await _body(request)).get("path")))
+    data = await _body(request)
+    if data.get("check"):
+        return _ok(newer=projects.newer_in_folder(data.get("path")))
+    return _ok(path=projects.prepare_open(data.get("path")))
 
 
 @post("/workflow/rename")
@@ -263,9 +267,11 @@ async def api_project_create(request):
 @post("/project/update")
 async def api_project_update(request):
     data = await _body(request)
+    fields = {key: data.get(key) for key in ("name", "color", "notes", "folder")}
+    if data.get("dry_run"):
+        return _ok(**projects.update_project(data.get("id"), **fields, dry_run=True))
     return _ok(project=projects.update_project(
-        data.get("id"), name=data.get("name"), color=data.get("color"), notes=data.get("notes"),
-        folder=data.get("folder")))
+        data.get("id"), **fields, prefix=data.get("prefix"), moved=data.get("moved")))
 
 
 @post("/project/delete")

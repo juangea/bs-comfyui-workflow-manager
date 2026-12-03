@@ -49,7 +49,12 @@ const I18N = {
     opt_delete_files: "Also delete its workflows from disk (other files in the folder are kept)",
     opt_delete_files_tags: "Also delete its workflows from disk (those also in another project are kept)",
     st_done: "Done.", st_saved: "Saved {name}.", st_save_cancelled: "Not saved.",
-    st_close_tabs: "Close the open tabs in this folder first: {files}", st_no_bridge: "Open this panel from the ComfyUI sidebar.",
+    folder_not_changed: "The project folder has not been changed", btn_ok: "OK",
+    folder_renamed_title: "Some workflows have a new name",
+    folder_renamed: "The folder already had different workflows with the same name. Both are kept, and yours are now called: {files}",
+    st_refreshed: "Updated",
+    tab_outdated: "The project folder has a newer version. To load it, close this tab and open it again. If you save instead, both are kept.",
+    st_close_tabs: "Close these open tabs first: {files}", st_no_bridge: "Open this panel from the ComfyUI sidebar.",
     st_folder_kept: "Workflows deleted. The folder was kept because it contains other files.",
     fb_title: "Choose a folder on the ComfyUI server", fb_roots: "Server roots", fb_new_folder: "New folder here",
     fb_select: "Select this folder", fb_up: "Up", fb_empty: "(no subfolders)", fb_new_name: "New folder name",
@@ -133,7 +138,12 @@ const I18N = {
     opt_delete_files: "Borrar también sus workflows del disco (los demás archivos de la carpeta se conservan)",
     opt_delete_files_tags: "Borrar también sus workflows del disco (se conservan los que estén en otro proyecto)",
     st_done: "Hecho.", st_saved: "Guardado {name}.", st_save_cancelled: "No se ha guardado.",
-    st_close_tabs: "Cierra primero las pestañas abiertas de esta carpeta: {files}", st_no_bridge: "Abre este panel desde la barra lateral de ComfyUI.",
+    folder_not_changed: "La carpeta del proyecto no ha cambiado", btn_ok: "Aceptar",
+    folder_renamed_title: "Algunos workflows tienen otro nombre",
+    folder_renamed: "La carpeta ya tenía workflows distintos con el mismo nombre. Se conservan los dos, y los tuyos se llaman ahora: {files}",
+    st_refreshed: "Actualizado",
+    tab_outdated: "La carpeta del proyecto tiene una versión más nueva. Para cargarla, cierra esta pestaña y ábrela otra vez. Si guardas, se conservan las dos.",
+    st_close_tabs: "Cierra primero estas pestañas abiertas: {files}", st_no_bridge: "Abre este panel desde la barra lateral de ComfyUI.",
     st_folder_kept: "Workflows borrados. La carpeta se conserva porque contiene otros archivos.",
     fb_title: "Elige una carpeta en el servidor de ComfyUI", fb_roots: "Raíces del servidor", fb_new_folder: "Nueva carpeta aquí",
     fb_select: "Seleccionar esta carpeta", fb_up: "Subir", fb_empty: "(sin subcarpetas)", fb_new_name: "Nombre de la carpeta nueva",
@@ -274,6 +284,9 @@ const state = {
   showLinked: storageGet("bswm_show_linked", "0") === "1",
   gitProject: null,
   openClick: 0,
+  treeAsked: 0,              // peticiones del árbol: una respuesta atrasada no pisa a otra posterior
+  treeShown: 0,
+  running: 0,                // operaciones en curso: mientras, el árbol no se actualiza solo
   gitRefresh: 0,
   gitShown: null,
   exportPending: new Set(),
@@ -416,6 +429,7 @@ function setNodeStatus(node, msg, kind = "") {
 // Ejecuta una operación, muestra errores y refresca el árbol y las pestañas.
 async function run(fn, doneMessage) {
   state.undo = null;
+  state.running++;
   try {
     const result = await fn();
     await refresh();
@@ -425,6 +439,8 @@ async function run(fn, doneMessage) {
     setStatus(errText(e), "error");
     await refresh().catch(() => {});
     return undefined;
+  } finally {
+    state.running--;
   }
 }
 
@@ -446,6 +462,7 @@ function openModal(title, onSubmit, okLabel, okClass) {
   ok.textContent = okLabel || t("btn_accept");
   ok.className = "btn " + (okClass || "primary");
   cancel.textContent = t("btn_cancel");
+  cancel.classList.remove("hidden");
   modal.classList.remove("hidden");
   const close = () => {
     modal.classList.add("hidden");
@@ -479,6 +496,14 @@ function showConfirm(title, message, okLabel, danger = false, extra = null) {
     openModal(title, resolve, okLabel, danger ? "danger" : "primary");
     $("#modal-cancel").focus();
   });
+}
+
+// Un aviso: no hay nada que cancelar.
+function showNotice(title, message) {
+  const closed = showConfirm(title, message, t("btn_ok"));
+  $("#modal-cancel").classList.add("hidden");
+  $("#modal-ok").focus();
+  return closed;
 }
 
 // fields: [{key,label,type,value,placeholder,options,hint}]
@@ -743,7 +768,7 @@ function fileRow(item, depth, showFolder) {
   const key = item.key;
   state.items.set(key, item);
   state.order.push(key);
-  const marks = [el("span", { class: "t-tab" })];
+  const marks = [el("span", { class: "t-badge warn t-outdated", title: t("tab_outdated") }, icon("warn", "")), el("span", { class: "t-tab" })];
   const others = (state.pathProjects.get(item.path) || []).filter((p) => p.id !== item.pid);
   if (others.length) {
     const title = t("also_in", { projects: others.map((p) => p.name).join(", ") }) + " " + t("warn_shared");
@@ -958,6 +983,8 @@ function updateTabMarks() {
     const tab = open.get(r.dataset.path);
     r.classList.toggle("tab-open", !!tab);
     r.classList.toggle("tab-modified", !!(tab && tab.modified));
+    const item = state.items.get(r.dataset.key);
+    r.classList.toggle("tab-outdated", !!(tab && tab.loaded && item && item.newer));
     r.classList.toggle("active", r.dataset.path === active);
   });
 }
@@ -1028,13 +1055,19 @@ async function openItem(item) {
   if (item.pid) rememberProject(item.pid);
   const click = ++state.openClick;
   try {
-    // Con pestaña abierta solo se cambia a ella: nunca se recarga desde el disco. Salvo que aún no esté
-    // cargada (restaurada al arrancar): esa se leerá del disco, y debe ser la copia más reciente.
+    // Con pestaña abierta solo se cambia a ella, salvo que no tenga cambios y la carpeta del proyecto traiga
+    // una versión más nueva.
+    if (b.openNewest) {
+      const { outdated } = await b.openNewest(item.path, !!item.newer);
+      if (outdated) setStatus(t("tab_outdated"), "error");
+      else if (item.newer) await loadTree();
+      return;
+    }
+    // Página de ComfyUI sin recargar desde una versión anterior.
     if (!b.isOpen(item.path) || !b.isLoaded(item.path)) {
       await postJSON(`${API}/workflow/prepare-open`, { path: item.path });
       await b.sync();
     }
-    // Si mientras tanto se ha hecho clic en otro, manda ese.
     if (click !== state.openClick) return;
     await b.open(item.path);
   } catch (e) {
@@ -1850,18 +1883,26 @@ async function projectForm(existing) {
   ];
   const v = await showForm(existing ? t("f_edit_project") : t("f_new_project"), fields, t("btn_save"));
   if (!v) return null;
-  if (existing && v.folder !== (existing.folder || "")) {
+  const folderChanged = !!existing && v.folder !== (existing.folder || "");
+  if (folderChanged && existing.folder) {
     const b = bridge();
     const open = b ? existing.items.filter((i) => b.isOpen(i.path)).map((i) => i.name) : [];
     if (open.length) {
-      setStatus(t("st_close_tabs", { files: open.join(", ") }), "error");
+      await folderNotChanged(t("st_close_tabs", { files: open.join(", ") }));
       return null;
     }
   }
   let created = null;
+  let problem = "";
+  let renamed = [];
   await run(async () => {
     if (existing) {
-      await postJSON(`${API}/project/update`, { id: existing.id, ...v });
+      try {
+        renamed = await updateWithTabs({ id: existing.id, ...v }, folderChanged && !existing.folder);
+      } catch (e) {
+        if (folderChanged) problem = errText(e);
+        throw e;
+      }
     } else {
       const res = await postJSON(`${API}/project/create`, v);
       created = res.project.id;
@@ -1871,7 +1912,49 @@ async function projectForm(existing) {
       saveExpanded();
     }
   });
+  if (problem) await folderNotChanged(problem);
+  else if (renamed.length) {
+    const name = (f) => f.split("/").pop().replace(/\.json$/i, "");
+    const files = renamed.map((r) => `${name(r.old)} → ${name(r.new)}`).join(", ");
+    await showNotice(t("folder_renamed_title"), t("folder_renamed", { files }));
+  }
   return created;
+}
+
+// El aviso de la barra de estado se pierde fácilmente, y parecería que la carpeta ha quedado asignada.
+function folderNotChanged(message) {
+  setStatus(message, "error");
+  return showNotice(t("folder_not_changed"), message);
+}
+
+// Al dar carpeta a un proyecto sus workflows cambian de sitio en ComfyUI: los que tienen pestaña se mueven
+// antes con ComfyUI, para que la pestaña los siga y sus guardados lleguen a la carpeta. Devuelve los que han
+// tomado otro nombre, por haber ya uno distinto con el suyo en la carpeta.
+async function updateWithTabs(body, moves) {
+  const b = bridge();
+  if (!moves) {
+    await postJSON(`${API}/project/update`, body);
+    return [];
+  }
+  const plan = await postJSON(`${API}/project/update`, { ...body, dry_run: true });
+  const done = [];
+  try {
+    for (const m of plan.moves.filter((x) => b && b.isOpen(x.old))) {
+      await b.renameOpen(m.old, m.new);
+      done.push(m);
+    }
+    const extra = done.length ? { prefix: plan.prefix, moved: Object.fromEntries(done.map((m) => [m.old, m.new])) } : {};
+    await postJSON(`${API}/project/update`, { ...body, ...extra });
+    return plan.renamed;
+  } catch (e) {
+    // Puede haberse hecho y perderse solo la respuesta: entonces deshacer sacaría las pestañas del proyecto.
+    const tree = e.code ? null : await getJSON(`${API}/tree`).catch(() => null);
+    const now = tree && tree.projects.find((p) => p.id === body.id);
+    if (now && now.folder) return plan.renamed;
+    // Las pestañas vuelven a donde estaban: los archivos y el proyecto no deben quedar a medias.
+    for (const m of done.reverse()) await b.renameOpen(m.new, m.old).catch(console.error);
+    throw e;
+  }
 }
 
 async function deleteProject(p) {
@@ -2292,9 +2375,45 @@ function loadSettings() {
 //  navegación / arranque
 // ============================================================
 async function loadTree() {
-  state.tree = await getJSON(`${API}/tree`);
+  const id = ++state.treeAsked;
+  const tree = await getJSON(`${API}/tree`);
+  if (id < state.treeShown) return;
+  state.treeShown = id;
+  state.tree = tree;
   renderTree();
   updateSaveBar();
+}
+
+// El árbol se actualiza solo: otro ComfyUI, un `git pull` o cualquier programa pueden cambiar las carpetas.
+const AUTO_REFRESH_MS = 4000;
+let autoTimer = null;
+let autoLoading = false;
+
+function autoRefreshBusy() {
+  return document.hidden || activeView() !== "library" || state.running || state.drag || shiftDrag || state.editing
+    || state.pressed || window.__ctx || dismissActiveModal || $(".fb-overlay") || !$("#help-modal").classList.contains("hidden");
+}
+
+async function autoRefresh() {
+  clearTimeout(autoTimer);
+  if (autoLoading) return;
+  autoLoading = true;
+  const started = Date.now();
+  try {
+    if (!autoRefreshBusy()) {
+      const asked = state.treeAsked;
+      const tree = await getJSON(`${API}/tree`);
+      // Si entretanto se ha pedido otra vez o ha empezado una operación, esta respuesta puede ser anterior.
+      if (asked === state.treeAsked && !autoRefreshBusy() && JSON.stringify(tree) !== JSON.stringify(state.tree)) {
+        state.tree = tree;
+        renderTree();
+        updateSaveBar();
+      }
+    }
+  } catch (e) { /* ComfyUI parado o sin conexión: se reintenta */ }
+  autoLoading = false;
+  // Con una carpeta lenta se espera más, para no pasarse el rato leyéndola.
+  autoTimer = setTimeout(autoRefresh, Math.max(AUTO_REFRESH_MS, (Date.now() - started) * 10));
 }
 
 async function refresh() {
@@ -2407,7 +2526,9 @@ function wireEvents() {
   $("#sb-save").addEventListener("click", saveActive);
   $("#sb-save-project").addEventListener("click", saveToProject);
   $("#search").addEventListener("input", renderTree);
-  $("#btn-refresh").addEventListener("click", () => refresh().catch((e) => setStatus(errText(e), "error")));
+  $("#btn-refresh").addEventListener("click", () => refresh()
+    .then(() => setStatus(t("st_refreshed"), "ok"))
+    .catch((e) => setStatus(errText(e), "error")));
   $("#btn-collapse").appendChild(icon("collapse", ""));
   $("#btn-collapse").addEventListener("click", () => {
     state.expanded = new Set([...state.expanded].filter((k) => k.startsWith("sec:")));
@@ -2522,6 +2643,8 @@ async function init() {
   }
   setInterval(pollTabs, 700);
   pollTabs();
+  autoRefresh();
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) autoRefresh(); });
   resumeExports();
 }
 
